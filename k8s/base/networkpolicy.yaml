@@ -1,0 +1,13 @@
+# Only allow traffic to the API on its port; everything else is denied.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-api
+spec:
+  podSelector:
+    matchLabels:
+      app: demo-api
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 8000

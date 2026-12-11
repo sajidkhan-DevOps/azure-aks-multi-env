@@ -1,0 +1,95 @@
+name: deploy
+
+# Runs after CI passes on main. Dev deploys automatically, prod waits for a manual approval.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC login to Azure, no stored secrets
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  build-push:
+    name: build + push to ACR
+    if: >-
+      vars.AZURE_CLIENT_ID != '' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - id: meta
+        run: echo "image=${{ vars.ACR_LOGIN_SERVER }}/demo-api:${{ github.sha }}" >> "$GITHUB_OUTPUT"
+      - name: build and push
+        run: |
+          az acr login --name "${{ vars.ACR_LOGIN_SERVER }}"
+          docker build --build-arg APP_VERSION=${{ github.sha }} -t "${{ steps.meta.outputs.image }}" app
+          docker push "${{ steps.meta.outputs.image }}"
+
+  deploy-dev:
+    name: deploy → dev
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/use-kubelogin@v1
+        with:
+          kubelogin-version: v0.1.4
+      - uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ vars.DEV_RESOURCE_GROUP }}
+          cluster-name: ${{ vars.DEV_CLUSTER_NAME }}
+          use-kubelogin: "true"
+      - name: apply manifests
+        working-directory: k8s/overlays/dev
+        run: |
+          kustomize edit set image demo-api=${{ needs.build-push.outputs.image }}
+          kubectl apply -k .
+          kubectl -n demo-dev rollout status deployment/demo-api --timeout=180s
+
+  deploy-prod:
+    name: deploy → prod
+    needs: [build-push, deploy-dev]
+    runs-on: ubuntu-latest
+    environment: production # required reviewers configured in GitHub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/use-kubelogin@v1
+        with:
+          kubelogin-version: v0.1.4
+      - uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ vars.PROD_RESOURCE_GROUP }}
+          cluster-name: ${{ vars.PROD_CLUSTER_NAME }}
+          use-kubelogin: "true"
+      - name: apply manifests
+        working-directory: k8s/overlays/prod
+        run: |
+          kustomize edit set image demo-api=${{ needs.build-push.outputs.image }}
+          kubectl apply -k .
+          kubectl -n demo-prod rollout status deployment/demo-api --timeout=300s
